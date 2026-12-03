@@ -6,6 +6,7 @@ pub struct State {
     pub priv_key: Option<rbw::locked::Keys>,
     pub org_keys:
         Option<std::collections::HashMap<String, rbw::locked::Keys>>,
+    pub lock_generation: u64,
     pub timeout: crate::timeout::Timeout,
     pub timeout_duration: std::time::Duration,
     pub sync_timeout: crate::timeout::Timeout,
@@ -13,18 +14,6 @@ pub struct State {
     pub notifications_handler: crate::notifications::Handler,
     pub master_password_reprompt: std::collections::HashSet<[u8; 32]>,
     pub master_password_reprompt_initialized: bool,
-
-    // this is stored here specifically for the use of the ssh agent, because
-    // requests made to the ssh agent don't include an environment, and so we
-    // can't properly initialize the pinentry process. we work around this by
-    // just reusing the last environment we saw being sent to the main agent
-    // (there should be at least one in most cases because you need to start
-    // the rbw agent in order to make it start serving on the ssh agent
-    // socket, and that initial request should come with an environment).
-    //
-    // we should not use this for any requests on the main agent, those
-    // should all send their own environment over.
-    pub last_environment: rbw::protocol::Environment,
 
     #[cfg(feature = "clipboard")]
     pub clipboard: Option<arboard::Clipboard>,
@@ -45,37 +34,36 @@ impl State {
         self.timeout.set(self.timeout_duration);
     }
 
+    pub fn install_keys(
+        &mut self,
+        keys: rbw::locked::Keys,
+        org_keys: std::collections::HashMap<String, rbw::locked::Keys>,
+    ) {
+        self.priv_key = Some(keys);
+        self.org_keys = Some(org_keys);
+        self.lock_generation = self.lock_generation.wrapping_add(1);
+    }
+
     pub fn clear(&mut self) {
         self.priv_key = None;
         self.org_keys = None;
         self.timeout.clear();
     }
 
+    pub fn invalidate_unlock(&mut self) {
+        self.clear();
+        self.lock_generation = self.lock_generation.wrapping_add(1);
+    }
+
     pub fn set_sync_timeout(&self) {
         self.sync_timeout.set(self.sync_timeout_duration);
     }
 
-    // the way we structure the client/agent split in rbw makes the master
-    // password reprompt feature a bit complicated to implement - it would be
-    // a lot easier to just have the client do the prompting, but that would
-    // leave it open to someone reading the cipherstring from the local
-    // database and passing it to the agent directly, bypassing the client.
-    // the agent is the thing that holds the unlocked secrets, so it also
-    // needs to be the thing guarding access to master password reprompt
-    // entries. we only pass individual cipherstrings to the agent though, so
-    // the agent needs to be able to recognize the cipherstrings that need
-    // reprompting, without the additional context of the entry they came
-    // from. in addition, because the reprompt state is stored in the sync db
-    // in plaintext, we can't just read it from the db directly, because
-    // someone could just edit the file on disk before making the request.
-    //
-    // therefore, the solution we choose here is to keep an in-memory set of
-    // cipherstrings that we know correspond to entries with master password
-    // reprompt enabled. this set is only updated when the agent itself does
-    // a sync, so it can't be bypassed by editing the on-disk file directly.
-    // if the agent gets a request for any of those cipherstrings that it saw
-    // marked as master password reprompt during the most recent sync, it
-    // forces a reprompt.
+    // Decrypt requests carry individual ciphertexts. Track the ciphertexts
+    // that require verification so the agent can enforce the same policy for
+    // CLI and SSH requests. Seed the set from the cache on first use, then
+    // update it from the agent's own syncs. This keeps later edits to the
+    // on-disk metadata from changing the loaded policy.
     pub fn set_master_password_reprompt(
         &mut self,
         entries: &[rbw::db::Entry],
@@ -135,14 +123,8 @@ impl State {
         self.master_password_reprompt_initialized
     }
 
-    pub fn last_environment(&self) -> &rbw::protocol::Environment {
-        &self.last_environment
-    }
-
-    pub fn set_last_environment(
-        &mut self,
-        environment: rbw::protocol::Environment,
-    ) {
-        self.last_environment = environment;
+    pub fn requires_master_password(&self, cipherstring: &str) -> bool {
+        let hash: [u8; 32] = sha2::Sha256::digest(cipherstring).into();
+        self.master_password_reprompt.contains(&hash)
     }
 }

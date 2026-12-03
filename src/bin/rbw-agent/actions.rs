@@ -1,10 +1,6 @@
 use anyhow::Context as _;
-use sha2::Digest as _;
 
-pub async fn register(
-    sock: &mut crate::sock::Sock,
-    environment: &rbw::protocol::Environment,
-) -> anyhow::Result<()> {
+pub async fn register(sock: &mut crate::sock::Sock) -> anyhow::Result<()> {
     let db = load_db().await.unwrap_or_else(|_| rbw::db::Db::new());
 
     if db.needs_login() {
@@ -28,28 +24,31 @@ pub async fn register(
             } else {
                 None
             };
-            let client_id = rbw::pinentry::getpin(
-                &config_pinentry().await?,
-                "API key client__id",
-                &format!("Log in to {host}"),
-                err.as_deref(),
-                environment,
-                false,
-            )
-            .await
-            .context("failed to read client_id from pinentry")?;
-            let client_secret = rbw::pinentry::getpin(
-                &config_pinentry().await?,
-                "API key client__secret",
-                &format!("Log in to {host}"),
-                err.as_deref(),
-                environment,
-                false,
-            )
-            .await
-            .context("failed to read client_secret from pinentry")?;
+            let client_id = sock
+                .prompt(rbw::protocol::Prompt {
+                    label: "API key client__id".into(),
+                    description: format!("Log in to {host}"),
+                    error: err.clone(),
+                })
+                .await?;
+            let client_secret = sock
+                .prompt(rbw::protocol::Prompt {
+                    label: "API key client__secret".into(),
+                    description: format!("Log in to {host}"),
+                    error: err,
+                })
+                .await?;
+            std::str::from_utf8(client_id.password())
+                .context("API key client ID is not UTF-8")?;
+            std::str::from_utf8(client_secret.password())
+                .context("API key client secret is not UTF-8")?;
             let apikey = rbw::locked::ApiKey::new(client_id, client_secret);
-            match rbw::actions::register(&email, apikey.clone()).await {
+            match authenticate_while_connected(
+                sock,
+                rbw::actions::register(&email, apikey),
+            )
+            .await?
+            {
                 Ok(()) => {
                     break;
                 }
@@ -78,13 +77,13 @@ pub async fn register(
 pub async fn login(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
     let db = load_db().await.unwrap_or_else(|_| rbw::db::Db::new());
 
     if db.needs_login() {
+        let lock_generation = state.lock().await.lock_generation;
         let email = config_email().await?;
-        let (tokens, password) = authenticate(&email, environment).await?;
+        let (tokens, password) = authenticate(&email, sock).await?;
         let (
             access_token,
             refresh_token,
@@ -95,7 +94,9 @@ pub async fn login(
             protected_key,
         ) = tokens;
         login_success(
+            sock,
             state,
+            lock_generation,
             access_token,
             refresh_token,
             kdf,
@@ -125,9 +126,21 @@ type LoginTokens = (
     String,
 );
 
+async fn authenticate_while_connected<F: std::future::Future>(
+    sock: &crate::sock::Sock,
+    request: F,
+) -> anyhow::Result<F::Output> {
+    // Call between prompts, when the client has no reply to send.
+    tokio::select! {
+        biased;
+        _ = sock.disconnected() => anyhow::bail!("authentication cancelled: client disconnected"),
+        result = request => Ok(result),
+    }
+}
+
 async fn authenticate(
     email: &str,
-    environment: &rbw::protocol::Environment,
+    sock: &mut crate::sock::Sock,
 ) -> anyhow::Result<(LoginTokens, rbw::locked::Password)> {
     let url_str = config_base_url().await?;
     let url =
@@ -147,17 +160,19 @@ async fn authenticate(
         } else {
             None
         };
-        let password = rbw::pinentry::getpin(
-            &config_pinentry().await?,
-            "Master Password",
-            &format!("Log in to {host}"),
-            err.as_deref(),
-            environment,
-            true,
+        let password = sock
+            .prompt(rbw::protocol::Prompt {
+                label: "Master Password".into(),
+                description: format!("Log in to {host}"),
+                error: err,
+            })
+            .await?;
+        match authenticate_while_connected(
+            sock,
+            rbw::actions::login(email, password.clone(), None, None),
         )
-        .await
-        .context("failed to read password from pinentry")?;
-        match rbw::actions::login(email, password.clone(), None, None).await {
+        .await?
+        {
             Ok(tokens) => return Ok((tokens, password)),
             Err(rbw::error::Error::TwoFactorRequired {
                 providers,
@@ -176,15 +191,18 @@ async fn authenticate(
                             if let Some(sso_email_2fa_session_token) =
                                 sso_email_2fa_session_token
                             {
-                                rbw::actions::send_two_factor_email(
-                                    email,
-                                    &sso_email_2fa_session_token,
+                                authenticate_while_connected(
+                                    sock,
+                                    rbw::actions::send_two_factor_email(
+                                        email,
+                                        &sso_email_2fa_session_token,
+                                    ),
                                 )
-                                .await?;
+                                .await??;
                             }
                         }
                         let tokens = two_factor(
-                            environment,
+                            sock,
                             email,
                             password.clone(),
                             provider,
@@ -216,7 +234,7 @@ async fn authenticate(
 }
 
 async fn two_factor(
-    environment: &rbw::protocol::Environment,
+    sock: &mut crate::sock::Sock,
     email: &str,
     password: rbw::locked::Password,
     provider: rbw::api::TwoFactorProviderType,
@@ -238,25 +256,25 @@ async fn two_factor(
         } else {
             None
         };
-        let code = rbw::pinentry::getpin(
-            &config_pinentry().await?,
-            provider.header(),
-            provider.message(),
-            err.as_deref(),
-            environment,
-            provider.grab(),
-        )
-        .await
-        .context("failed to read code from pinentry")?;
+        let code = sock
+            .prompt(rbw::protocol::Prompt {
+                label: provider.header().into(),
+                description: provider.message().into(),
+                error: err,
+            })
+            .await?;
         let code = std::str::from_utf8(code.password())
             .context("code was not valid utf8")?;
-        match rbw::actions::login(
-            email,
-            password.clone(),
-            Some(code),
-            Some(provider),
+        match authenticate_while_connected(
+            sock,
+            rbw::actions::login(
+                email,
+                password.clone(),
+                Some(code),
+                Some(provider),
+            ),
         )
-        .await
+        .await?
         {
             Ok((
                 access_token,
@@ -308,7 +326,9 @@ async fn two_factor(
 }
 
 async fn login_success(
+    sock: &crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    lock_generation: u64,
     access_token: String,
     refresh_token: String,
     kdf: rbw::api::KdfType,
@@ -320,16 +340,29 @@ async fn login_success(
     db: rbw::db::Db,
     email: String,
 ) -> anyhow::Result<()> {
-    let db_guard = lock_db().await?;
-    let mut db = load_db().await.unwrap_or(db);
-    db.access_token = Some(access_token.clone());
-    db.refresh_token = Some(refresh_token.clone());
+    let prepare_save = async {
+        let db_guard = lock_db().await?;
+        let current = load_db().await.unwrap_or(db);
+        let locked_state = state.lock().await;
+        Ok::<_, anyhow::Error>((db_guard, current, locked_state))
+    };
+    let (db_guard, mut db, locked_state) = tokio::select! {
+        biased;
+        _ = sock.disconnected() => anyhow::bail!("login cancelled: client disconnected"),
+        result = prepare_save => result?,
+    };
+    if locked_state.lock_generation != lock_generation {
+        anyhow::bail!("vault state changed during login");
+    }
+    db.access_token = Some(access_token);
+    db.refresh_token = Some(refresh_token);
     db.kdf = Some(kdf);
     db.iterations = Some(iterations);
     db.memory = memory;
     db.parallelism = parallelism;
     db.protected_key = Some(protected_key.clone());
     save_db(&db, &db_guard).await?;
+    drop(locked_state);
     drop(db_guard);
 
     sync(None, state.clone()).await?;
@@ -353,125 +386,103 @@ async fn login_success(
         &db.protected_org_keys,
     );
 
-    match res {
-        Ok((keys, org_keys)) => {
-            let mut state = state.lock().await;
-            state.priv_key = Some(keys);
-            state.org_keys = Some(org_keys);
-        }
-        Err(e) => return Err(e).context("failed to unlock database"),
-    }
-
-    Ok(())
-}
-
-async fn unlock_state(
-    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    environment: &rbw::protocol::Environment,
-) -> anyhow::Result<()> {
-    if state.lock().await.needs_unlock() {
-        let db = load_db().await?;
-
-        let Some(kdf) = db.kdf else {
-            return Err(anyhow::anyhow!("failed to find kdf type in db"));
-        };
-
-        let Some(iterations) = db.iterations else {
-            return Err(anyhow::anyhow!(
-                "failed to find number of iterations in db"
-            ));
-        };
-
-        let memory = db.memory;
-        let parallelism = db.parallelism;
-
-        let Some(protected_key) = db.protected_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected key in db"
-            ));
-        };
-        let Some(protected_private_key) = db.protected_private_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected private key in db"
-            ));
-        };
-
-        let email = config_email().await?;
-
-        let mut err_msg = None;
-        for i in 1_u8..=3 {
-            let err = if i > 1 {
-                // this unwrap is safe because we only ever continue the loop
-                // if we have set err_msg
-                Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
-            } else {
-                None
-            };
-            let password = rbw::pinentry::getpin(
-                &config_pinentry().await?,
-                "Master Password",
-                &format!(
-                    "Unlock the local database for '{}'",
-                    rbw::dirs::profile()
-                ),
-                err.as_deref(),
-                environment,
-                true,
-            )
-            .await
-            .context("failed to read password from pinentry")?;
-            match rbw::actions::unlock(
-                &email,
-                &password,
-                kdf,
-                iterations,
-                memory,
-                parallelism,
-                &protected_key,
-                &protected_private_key,
-                &db.protected_org_keys,
-            ) {
-                Ok((keys, org_keys)) => {
-                    unlock_success(state, keys, org_keys).await?;
-                    break;
-                }
-                Err(rbw::error::Error::IncorrectPassword { message }) => {
-                    if i == 3 {
-                        return Err(rbw::error::Error::IncorrectPassword {
-                            message,
-                        })
-                        .context("failed to unlock database");
-                    }
-                    err_msg = Some(message);
-                }
-                Err(e) => return Err(e).context("failed to unlock database"),
-            }
-        }
-    }
-
-    Ok(())
+    let (keys, org_keys) = res.context("failed to unlock database")?;
+    unlock_success(sock, &state, lock_generation, keys, org_keys).await
 }
 
 pub async fn unlock(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
-    unlock_state(state, environment).await?;
+    let lock_generation = {
+        let state = state.lock().await;
+        state.needs_unlock().then_some(state.lock_generation)
+    };
+    if let Some(lock_generation) = lock_generation {
+        let description = format!(
+            "Unlock the local database for '{}'",
+            rbw::dirs::profile()
+        );
+        let (keys, org_keys) =
+            verify_vault_password(sock, &description).await?;
+        unlock_success(sock, &state, lock_generation, keys, org_keys).await?;
+    }
 
     respond_ack(sock).await?;
 
     Ok(())
 }
 
+async fn verify_vault_password(
+    sock: &mut crate::sock::Sock,
+    description: &str,
+) -> anyhow::Result<(
+    rbw::locked::Keys,
+    std::collections::HashMap<String, rbw::locked::Keys>,
+)> {
+    let db = load_db().await?;
+    let kdf = db.kdf.context("failed to find kdf type in db")?;
+    let iterations = db
+        .iterations
+        .context("failed to find number of iterations in db")?;
+    let protected_key = db
+        .protected_key
+        .context("failed to find protected key in db")?;
+    let protected_private_key = db
+        .protected_private_key
+        .context("failed to find protected private key in db")?;
+    let email = config_email().await?;
+
+    let mut error = None;
+    for attempt in 1..=3 {
+        let password = sock
+            .prompt(rbw::protocol::Prompt {
+                label: "Master Password".into(),
+                description: description.into(),
+                error,
+            })
+            .await?;
+        match rbw::actions::unlock(
+            &email,
+            &password,
+            kdf,
+            iterations,
+            db.memory,
+            db.parallelism,
+            &protected_key,
+            &protected_private_key,
+            &db.protected_org_keys,
+        ) {
+            Ok(keys) => return Ok(keys),
+            Err(rbw::error::Error::IncorrectPassword { message })
+                if attempt < 3 =>
+            {
+                error =
+                    Some(format!("{message} (attempt {}/3)", attempt + 1));
+            }
+            Err(e) => return Err(e).context("failed to unlock database"),
+        }
+    }
+    unreachable!()
+}
+
 async fn unlock_success(
-    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    sock: &crate::sock::Sock,
+    state: &tokio::sync::Mutex<crate::state::State>,
+    lock_generation: u64,
     keys: rbw::locked::Keys,
     org_keys: std::collections::HashMap<String, rbw::locked::Keys>,
 ) -> anyhow::Result<()> {
-    let mut state = state.lock().await;
-    state.priv_key = Some(keys);
-    state.org_keys = Some(org_keys);
+    let mut state = tokio::select! {
+        biased;
+        _ = sock.disconnected() => anyhow::bail!("unlock cancelled: client disconnected"),
+        state = state.lock() => state,
+    };
+    if state.lock_generation != lock_generation {
+        anyhow::bail!("vault state changed during unlock");
+    }
+    state.install_keys(keys, org_keys);
+    state.set_timeout();
     Ok(())
 }
 
@@ -479,7 +490,7 @@ pub async fn lock(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) -> anyhow::Result<()> {
-    state.lock().await.clear();
+    state.lock().await.invalidate_unlock();
 
     respond_ack(sock).await?;
 
@@ -536,9 +547,11 @@ pub async fn sync(
 pub async fn sync_interactive(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
-    let reauthentication = state.lock().await.reauthentication.clone();
+    let (reauthentication, lock_generation) = {
+        let state = state.lock().await;
+        (state.reauthentication.clone(), state.lock_generation)
+    };
     let _reauthentication =
         reauthentication.try_lock_owned().map_err(|_| {
             anyhow::anyhow!("reauthentication already in progress")
@@ -564,16 +577,14 @@ pub async fn sync_interactive(
         Err(error) => return Err(error),
     }
 
-    let prepare_commit = async {
-        rbw::pinentry::confirm(
-        &config.pinentry,
-        "The server rejected the saved login. Reauthenticate and replace the local login and vault only after successful validation?",
-        environment,
+    sock.confirm(
+        "The server rejected the saved login. Reauthenticate and replace the local login and vault only after successful validation?".into(),
     )
     .await
     .context("reauthentication was not confirmed")?;
+    let (tokens, password) = authenticate(email, sock).await?;
 
-        let (tokens, password) = authenticate(email, environment).await?;
+    let prepare_commit = async {
         let (
             access_token,
             refresh_token,
@@ -644,6 +655,9 @@ pub async fn sync_interactive(
             anyhow::bail!("local database changed during reauthentication; retry sync --reauth");
         }
         let locked_state = state.clone().lock_owned().await;
+        if locked_state.lock_generation != lock_generation {
+            anyhow::bail!("vault state changed during reauthentication");
+        }
         Ok::<_, anyhow::Error>((
             candidate,
             keys,
@@ -675,8 +689,7 @@ pub async fn sync_interactive(
         Err(error @ rbw::error::Error::SaveDbCommitted { .. }) => Some(error),
         Err(error) => return Err(error.into()),
     };
-    locked_state.priv_key = Some(keys);
-    locked_state.org_keys = Some(org_keys);
+    locked_state.install_keys(keys, org_keys);
     locked_state.set_master_password_reprompt(&candidate.entries);
     locked_state.set_timeout();
     drop(locked_state);
@@ -852,23 +865,21 @@ fn validate_candidate(
     Ok(())
 }
 
-async fn decrypt_cipher(
-    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    environment: &rbw::protocol::Environment,
+fn decrypt_cipher(
+    state: &crate::state::State,
     cipherstring: &str,
     entry_key: Option<&str>,
     org_id: Option<&str>,
+    reprompt_verified: bool,
 ) -> anyhow::Result<String> {
-    let mut state = state.lock().await;
-    if !state.master_password_reprompt_initialized() {
-        let db = load_db().await?;
-        state.set_master_password_reprompt(&db.entries);
-    }
     let Some(keys) = state.key(org_id) else {
         return Err(anyhow::anyhow!(
             "failed to find decryption keys in in-memory state"
         ));
     };
+    if !reprompt_verified && state.requires_master_password(cipherstring) {
+        anyhow::bail!("accessing this entry requires the master password");
+    }
     let entry_key = if let Some(entry_key) = entry_key {
         let key_cipherstring =
             rbw::cipherstring::CipherString::new(entry_key)
@@ -881,88 +892,6 @@ async fn decrypt_cipher(
     } else {
         None
     };
-
-    let mut sha256 = sha2::Sha256::new();
-    sha256.update(cipherstring);
-    let master_password_reprompt: [u8; 32] = sha256.finalize().into();
-    if state
-        .master_password_reprompt
-        .contains(&master_password_reprompt)
-    {
-        let db = load_db().await?;
-
-        let Some(kdf) = db.kdf else {
-            return Err(anyhow::anyhow!("failed to find kdf type in db"));
-        };
-
-        let Some(iterations) = db.iterations else {
-            return Err(anyhow::anyhow!(
-                "failed to find number of iterations in db"
-            ));
-        };
-
-        let memory = db.memory;
-        let parallelism = db.parallelism;
-
-        let Some(protected_key) = db.protected_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected key in db"
-            ));
-        };
-        let Some(protected_private_key) = db.protected_private_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected private key in db"
-            ));
-        };
-
-        let email = config_email().await?;
-
-        let mut err_msg = None;
-        for i in 1_u8..=3 {
-            let err = if i > 1 {
-                // this unwrap is safe because we only ever continue the loop
-                // if we have set err_msg
-                Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
-            } else {
-                None
-            };
-            let password = rbw::pinentry::getpin(
-                &config_pinentry().await?,
-                "Master Password",
-                "Accessing this entry requires the master password",
-                err.as_deref(),
-                environment,
-                true,
-            )
-            .await
-            .context("failed to read password from pinentry")?;
-            match rbw::actions::unlock(
-                &email,
-                &password,
-                kdf,
-                iterations,
-                memory,
-                parallelism,
-                &protected_key,
-                &protected_private_key,
-                &db.protected_org_keys,
-            ) {
-                Ok(_) => {
-                    break;
-                }
-                Err(rbw::error::Error::IncorrectPassword { message }) => {
-                    if i == 3 {
-                        return Err(rbw::error::Error::IncorrectPassword {
-                            message,
-                        })
-                        .context("failed to unlock database");
-                    }
-                    err_msg = Some(message);
-                }
-                Err(e) => return Err(e).context("failed to unlock database"),
-            }
-        }
-    }
 
     let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)
         .context("failed to parse encrypted secret")?;
@@ -979,14 +908,46 @@ async fn decrypt_cipher(
 pub async fn decrypt(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    environment: &rbw::protocol::Environment,
     cipherstring: &str,
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let plaintext =
-        decrypt_cipher(state, environment, cipherstring, entry_key, org_id)
+    let plaintext = {
+        let mut locked_state = state.lock().await;
+        if !locked_state.master_password_reprompt_initialized() {
+            let db = load_db().await?;
+            locked_state.set_master_password_reprompt(&db.entries);
+        }
+        let reprompt = locked_state.requires_master_password(cipherstring)
+            && locked_state.key(org_id).is_some()
+            && sock.can_prompt();
+        if reprompt {
+            let lock_generation = locked_state.lock_generation;
+            drop(locked_state);
+            verify_vault_password(
+                sock,
+                "Accessing this entry requires the master password",
+            )
             .await?;
+            locked_state = tokio::select! {
+                biased;
+                _ = sock.disconnected() => anyhow::bail!("decryption cancelled: client disconnected"),
+                state = state.lock() => state,
+            };
+            if locked_state.lock_generation != lock_generation {
+                anyhow::bail!(
+                    "vault state changed during password verification"
+                );
+            }
+        }
+        decrypt_cipher(
+            &locked_state,
+            cipherstring,
+            entry_key,
+            org_id,
+            reprompt,
+        )?
+    };
     respond_decrypt(sock, plaintext).await?;
 
     Ok(())
@@ -1126,11 +1087,6 @@ async fn config_base_url() -> anyhow::Result<String> {
     Ok(config.base_url())
 }
 
-async fn config_pinentry() -> anyhow::Result<String> {
-    let config = rbw::config::Config::load_async().await?;
-    Ok(config.pinentry)
-}
-
 pub async fn subscribe_to_notifications(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) -> anyhow::Result<()> {
@@ -1166,30 +1122,39 @@ pub async fn subscribe_to_notifications(
 pub async fn get_ssh_public_keys(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) -> anyhow::Result<Vec<String>> {
-    let environment = {
-        let state = state.lock().await;
-        state.set_timeout();
-        state.last_environment().clone()
-    };
-    unlock_state(state.clone(), &environment).await?;
+    let mut state = state.lock().await;
+    if state.needs_unlock() {
+        return Ok(Vec::new());
+    }
+    state.set_timeout();
 
     let db = load_db().await?;
+    if !state.master_password_reprompt_initialized() {
+        state.set_master_password_reprompt(&db.entries);
+    }
     let mut pubkeys = Vec::new();
 
     for entry in db.entries {
         if let rbw::db::EntryData::SshKey {
             public_key: Some(encrypted),
+            private_key,
             ..
         } = &entry.data
         {
+            if state.requires_master_password(encrypted)
+                || private_key
+                    .as_deref()
+                    .is_some_and(|key| state.requires_master_password(key))
+            {
+                continue;
+            }
             let plaintext = decrypt_cipher(
-                state.clone(),
-                &environment,
+                &state,
                 encrypted,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
-            )
-            .await?;
+                false,
+            )?;
 
             pubkeys.push(plaintext);
         }
@@ -1202,16 +1167,18 @@ pub async fn find_ssh_private_key(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     request_public_key: ssh_agent_lib::ssh_key::PublicKey,
 ) -> anyhow::Result<ssh_agent_lib::ssh_key::PrivateKey> {
-    let environment = {
-        let state = state.lock().await;
-        state.set_timeout();
-        state.last_environment().clone()
-    };
-    unlock_state(state.clone(), &environment).await?;
+    let mut state = state.lock().await;
+    if state.needs_unlock() {
+        anyhow::bail!("agent is locked; run rbw unlock");
+    }
+    state.set_timeout();
 
     let request_bytes = request_public_key.to_bytes();
 
     let db = load_db().await?;
+    if !state.master_password_reprompt_initialized() {
+        state.set_master_password_reprompt(&db.entries);
+    }
 
     for entry in db.entries {
         if let rbw::db::EntryData::SshKey {
@@ -1223,14 +1190,16 @@ pub async fn find_ssh_private_key(
             let Some(public_key_enc) = public_key else {
                 continue;
             };
+            if state.requires_master_password(public_key_enc) {
+                continue;
+            }
             let public_key_plaintext = decrypt_cipher(
-                state.clone(),
-                &environment,
+                &state,
                 public_key_enc,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
-            )
-            .await?;
+                false,
+            )?;
             let public_key_bytes =
                 ssh_agent_lib::ssh_key::PublicKey::from_openssh(
                     &public_key_plaintext,
@@ -1245,13 +1214,12 @@ pub async fn find_ssh_private_key(
                     })?;
 
                 let private_key_plaintext = decrypt_cipher(
-                    state.clone(),
-                    &environment,
+                    &state,
                     private_key_enc,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
-                )
-                .await?;
+                    false,
+                )?;
 
                 return ssh_agent_lib::ssh_key::PrivateKey::from_openssh(
                     private_key_plaintext,

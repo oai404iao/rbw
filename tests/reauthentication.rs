@@ -5,8 +5,8 @@ use std::{
     os::{
         fd::FromRawFd as _,
         unix::{
-            fs::{OpenOptionsExt as _, PermissionsExt as _},
-            net::UnixStream,
+            fs::PermissionsExt as _, net::UnixStream,
+            process::CommandExt as _,
         },
     },
     path::{Path, PathBuf},
@@ -22,11 +22,19 @@ use std::{
 use pkcs8::EncodePrivateKey as _;
 use rbw::{api::KdfType, cipherstring::CipherString, config::Config, db::Db};
 use serde_json::json;
+use ssh_agent_lib::{
+    blocking::Client as SshClient,
+    error::AgentError,
+    proto::{ProtoError, SignRequest},
+    ssh_key,
+};
 
 const EMAIL: &str = "reauth-fixture@example.invalid";
 const PASSWORD: &str = "fictitious-master-password";
 const SECRET: &str = "fixture-server-body-must-not-be-displayed";
 const LIMIT: Duration = Duration::from_secs(45);
+const REAUTH: &[&str] = &["sync", "--reauth"];
+const UNLOCK: &[&str] = &["unlock"];
 
 fn finish(mut child: Child) -> Output {
     let deadline = Instant::now() + LIMIT;
@@ -64,7 +72,16 @@ fn isolated(scenario: &str) {
         Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "fixture", "--nocapture"])
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env(
+                "PATH",
+                std::env::join_paths([
+                    root.as_path(),
+                    Path::new("/usr/bin"),
+                    Path::new("/bin"),
+                ])
+                .unwrap(),
+            )
+            .env("DISPLAY", ":fixture")
             .env("HOME", root.join("home"))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_CACHE_HOME", root.join("cache"))
@@ -151,35 +168,33 @@ fn normal_sync_cannot_overwrite_a_reauthenticated_candidate() {
     isolated("disconnect-commit");
 }
 
-// This executable implements only Assuan's fixture dialogue. Values and event
-// files belong exclusively to the isolated child process.
-const PINENTRY: &str = r#"#!/bin/sh
-if test -p "$REAUTH_ROOT/pinentry-lifetime"; then
- exec 3> "$REAUTH_ROOT/pinentry-lifetime"
- printf 'active\n' >&3
-fi
-printf 'OK fixture ready\n'
-prompt=''
-while IFS= read -r line; do
- case "$line" in
- SETPROMPT*) prompt="$line"; printf 'OK\n';;
- CONFIRM*)
+#[test]
+fn ssh_agent_serves_only_unlocked_keys_without_prompting() {
+    isolated("ssh-prompt");
+}
+
+// Emulate Zenity's command-line interface using the fixture's synthetic inputs.
+const ZENITY: &str = r#"#!/bin/sh
+case "$1" in
+ --question)
+   if test -p "$REAUTH_ROOT/dialog-lifetime"; then
+     exec 3> "$REAUTH_ROOT/dialog-lifetime"
+     printf 'active\n' >&3
+   fi
    printf 'CONFIRM\n' >> "$REAUTH_ROOT/prompts"
    while test -f "$REAUTH_ROOT/block"; do sleep 0.02; done
-   if test -f "$REAUTH_ROOT/reject"; then printf 'ERR 83886179 cancelled\n'; else printf 'OK\n'; fi;;
- GETPIN*)
+   if test -f "$REAUTH_ROOT/reject"; then exit 1; fi;;
+ --password)
    printf 'GETPIN\n' >> "$REAUTH_ROOT/prompts"
-   if test -f "$REAUTH_ROOT/cancel"; then printf 'ERR 83886179 cancelled\n'
-   else
-     case "$prompt" in
-       *Master*) if test -f "$REAUTH_ROOT/wrong"; then printf 'D wrong-fixture-password\nOK\n'; else printf 'D fictitious-master-password\nOK\n'; fi;;
-       *) printf 'D 123456\nOK\n';;
-     esac
-   fi;;
- BYE*) printf 'OK\n'; exit 0;;
- *) printf 'OK\n';;
- esac
-done
+   while test -f "$REAUTH_ROOT/block-password"; do sleep 0.02; done
+   if test -f "$REAUTH_ROOT/cancel"; then exit 1; fi
+   if test -f "$REAUTH_ROOT/wrong"; then printf 'wrong-fixture-password\n'; exit 0; fi
+   case "$2" in
+     '--title=rbw · Authenticator App — '*) printf '123456\n';;
+     *) printf 'fictitious-master-password\n';;
+   esac;;
+ *) printf 'unexpected dialog: %s\n' "$1" >&2; exit 2;;
+esac
 "#;
 
 struct Agent(Child);
@@ -190,9 +205,7 @@ impl Drop for Agent {
     }
 }
 
-// The PTY is only stdin; output remains captured for diagnostics. Holding the
-// master alive makes is_terminal true without involving a real user terminal.
-fn cli(args: &[&str], interactive: bool) -> (Child, Option<File>) {
+fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rbw"));
     // The fixture owns the foreground agent. Even a regression in CLI startup
     // must not discover an installed agent or leave a daemon behind.
@@ -203,49 +216,159 @@ fn cli(args: &[&str], interactive: bool) -> (Child, Option<File>) {
     );
     command
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let master = if interactive {
-        let (mut master, mut slave) = (-1, -1);
-        // SAFETY: openpty writes two valid descriptors on success; each is
-        // transferred exactly once into File, and no borrowed pointers escape.
-        unsafe {
-            assert_eq!(
-                libc::openpty(
-                    &raw mut master,
-                    &raw mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null()
-                ),
-                0
-            );
-            command.stdin(File::from_raw_fd(slave));
-            Some(File::from_raw_fd(master))
-        }
-    } else {
-        command.stdin(Stdio::null());
-        None
-    };
-    (command.spawn().unwrap(), master)
+    command
 }
 
-fn run(args: &[&str], interactive: bool) -> Output {
-    let (child, _master) = cli(args, interactive);
-    finish(child)
+fn new_session(command: &mut Command, tty: bool) -> &mut Command {
+    // SAFETY: the child only calls async-signal-safe syscalls before exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if tty && libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
+}
+
+fn cli(args: &[&str]) -> Child {
+    new_session(&mut command(args), false).spawn().unwrap()
+}
+
+fn run(args: &[&str]) -> Output {
+    finish(cli(args))
+}
+
+#[cfg(target_os = "linux")]
+fn interactive(args: &[&str]) -> Child {
+    new_session(command(args).arg("--gui"), false)
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn interactive(args: &[&str]) -> Child {
+    terminal(args)
+}
+
+fn terminal(args: &[&str]) -> Child {
+    let (mut master, mut slave) = (-1, -1);
+    let (master, slave) = unsafe {
+        // SAFETY: on success openpty initializes two distinct file descriptors.
+        assert_eq!(
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
+    let mut command = command(args);
+    let child = new_session(command.stdin(slave), true).spawn().unwrap();
+    drop(command);
+    thread::spawn(move || drive_terminal(master));
+    child
+}
+
+fn drive_terminal(mut master: File) {
+    let root = PathBuf::from(std::env::var_os("REAUTH_ROOT").unwrap());
+    let mut line = Vec::new();
+    let mut byte = [0];
+    while matches!(master.read(&mut byte), Ok(1)) {
+        if byte[0] == b'\n' {
+            line.clear();
+            continue;
+        }
+        line.push(byte[0]);
+        let confirm = line.ends_with(b" [y/N] ");
+        let password = line.ends_with(b"Master Password: ");
+        let totp = line.ends_with(b"Authenticator App: ");
+        if !confirm && !password && !totp {
+            continue;
+        }
+        line.clear();
+        let mut prompts = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("prompts"))
+            .unwrap();
+        writeln!(prompts, "{}", if confirm { "CONFIRM" } else { "GETPIN" })
+            .unwrap();
+        let block =
+            root.join(if confirm { "block" } else { "block-password" });
+        while block.exists() {
+            use rustix::event::{poll, PollFd, PollFlags, Timespec};
+            let mut pending =
+                [PollFd::new(&master, PollFlags::HUP | PollFlags::ERR)];
+            if poll(
+                &mut pending,
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 10_000_000,
+                }),
+            )
+            .unwrap()
+                != 0
+            {
+                return;
+            }
+        }
+        let answer: &[u8] = if confirm {
+            if root.join("reject").exists() {
+                b"n\n".as_slice()
+            } else {
+                b"y\n"
+            }
+        } else if root.join("cancel").exists() {
+            b"\x04"
+        } else if root.join("wrong").exists() {
+            b"wrong-fixture-password\n"
+        } else if totp {
+            b"123456\n"
+        } else {
+            if master.write_all(PASSWORD.as_bytes()).is_err() {
+                return;
+            }
+            b"\n"
+        };
+        if master.write_all(answer).is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dialog_lifetime(root: &Path) -> File {
+    use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+
+    let fifo = root.join("dialog-lifetime");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the NUL-terminated fixture-local path remains valid for the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)
+        .unwrap()
 }
 
 fn request(action: rbw::protocol::Action) -> rbw::protocol::Response {
     let mut sock = UnixStream::connect(rbw::dirs::socket_file()).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    serde_json::to_writer(
-        &mut sock,
-        &rbw::protocol::Request::new(
-            rbw::protocol::Environment::default(),
-            action,
-        ),
-    )
-    .unwrap();
+    serde_json::to_writer(&mut sock, &rbw::protocol::Request::new(action))
+        .unwrap();
     sock.write_all(b"\n").unwrap();
     let mut line = String::new();
     std::io::BufReader::new(sock).read_line(&mut line).unwrap();
@@ -323,6 +446,118 @@ fn vault(marker: u8) -> Vault {
             format!("org-fixture-{marker}").as_bytes(),
         ),
     }
+}
+
+fn ssh_fixture_keys(
+    db: &mut Db,
+    vault_marker: u8,
+) -> [ssh_key::PublicKey; 2] {
+    use rbw::api::CipherRepromptType;
+
+    let mut bytes = rbw::locked::Vec::new();
+    bytes.extend(std::iter::repeat_n(vault_marker, 64));
+    let keys = rbw::locked::Keys::new(bytes);
+    let encrypt = |bytes: &[u8]| {
+        CipherString::encrypt_symmetric(&keys, bytes)
+            .unwrap()
+            .to_string()
+    };
+    [
+        ("ordinary", 41, CipherRepromptType::None),
+        ("reprompt", 42, CipherRepromptType::Password),
+    ]
+    .map(|(id, seed, reprompt)| {
+        let private = ssh_key::PrivateKey::from(
+            ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]),
+        );
+        let public = private.public_key();
+        db.entries.push(rbw::db::Entry {
+            id: id.into(),
+            name: encrypt(id.as_bytes()),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            data: rbw::db::EntryData::SshKey {
+                private_key: Some(encrypt(
+                    private
+                        .to_openssh(ssh_key::LineEnding::LF)
+                        .unwrap()
+                        .as_bytes(),
+                )),
+                public_key: Some(encrypt(
+                    public.to_openssh().unwrap().as_bytes(),
+                )),
+                fingerprint: None,
+            },
+            notes: None,
+            fields: vec![],
+            history: vec![],
+            key: None,
+            master_password_reprompt: reprompt,
+        });
+        public.clone()
+    })
+}
+
+fn ssh_no_prompt(
+    root: &Path,
+    [ordinary, protected]: &[ssh_key::PublicKey; 2],
+) {
+    wait_for(|| rbw::dirs::ssh_agent_socket_file().exists());
+    let sock =
+        UnixStream::connect(rbw::dirs::ssh_agent_socket_file()).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut ssh = SshClient::new(sock);
+    let sign_request = |key: &ssh_key::PublicKey| SignRequest {
+        pubkey: key.key_data().clone(),
+        data: b"isolated fixture signing request".to_vec(),
+        flags: 0,
+    };
+    let sign_denied = |ssh: &mut SshClient<UnixStream>, key| {
+        let result = ssh.sign(sign_request(key));
+        assert!(
+            matches!(
+                result,
+                Err(AgentError::Proto(ProtoError::UnexpectedResponse))
+            ),
+            "{result:?}"
+        );
+    };
+
+    assert!(!run(UNLOCK).status.success());
+    assert!(ssh.request_identities().unwrap().is_empty());
+    sign_denied(&mut ssh, ordinary);
+    assert_eq!(counts(root), (0, 0));
+
+    std::fs::write(root.join("block-password"), "").unwrap();
+    let first = interactive(UNLOCK);
+    wait_for(|| counts(root) == (0, 1));
+    let second = finish(interactive(UNLOCK));
+    assert!(!second.status.success(), "{second:?}");
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("in progress"),
+        "{second:?}"
+    );
+    assert!(ssh.request_identities().unwrap().is_empty());
+    sign_denied(&mut ssh, ordinary);
+    assert_eq!(counts(root), (0, 1));
+
+    std::fs::write(root.join("cancel"), "").unwrap();
+    std::fs::remove_file(root.join("block-password")).unwrap();
+    assert!(!finish(first).status.success());
+    assert!(ssh.request_identities().unwrap().is_empty());
+    sign_denied(&mut ssh, ordinary);
+    std::fs::remove_file(root.join("cancel")).unwrap();
+
+    success(&finish(terminal(UNLOCK)));
+    let keys = ssh.request_identities().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(&keys[0].pubkey, ordinary.key_data());
+    let request = sign_request(ordinary);
+    let signature = ssh.sign(request.clone()).unwrap();
+    signature::Verifier::verify(ordinary, &request.data, &signature).unwrap();
+    sign_denied(&mut ssh, protected);
+    assert_eq!(counts(root), (0, 2));
 }
 
 struct Mock {
@@ -555,8 +790,7 @@ fn old_protocol(root: &Path) {
             }
         }
     });
-    for args in [&["sync"][..], &["sync", "--reauth"][..]] {
-        let output = run(args, true);
+    for output in [run(&["sync"]), finish(interactive(REAUTH))] {
         assert!(!output.status.success(), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr)
@@ -591,20 +825,16 @@ fn fixture() {
         );
     }
     rbw::dirs::make_all().unwrap();
-    let pinentry = root.join("pinentry");
-    std::fs::write(&pinentry, PINENTRY).unwrap();
-    std::fs::set_permissions(
-        &pinentry,
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    let zenity = root.join("zenity");
+    std::fs::write(&zenity, ZENITY).unwrap();
+    std::fs::set_permissions(&zenity, std::fs::Permissions::from_mode(0o700))
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
     let mut config = Config::new();
     config.email = Some(EMAIL.into());
     config.base_url = Some(server.clone());
     config.notifications_url = Some("http://127.0.0.1:1".into());
-    config.pinentry = pinentry.to_str().unwrap().into();
     config.sync_interval = u64::from(scenario == "background");
     if matches!(scenario.as_str(), "locked-success" | "expired-success") {
         config.lock_timeout = 1;
@@ -638,6 +868,8 @@ fn fixture() {
         key: None,
         master_password_reprompt: rbw::api::CipherRepromptType::None,
     });
+    let ssh_keys =
+        (scenario == "ssh-prompt").then(|| ssh_fixture_keys(&mut db, 11));
     assert!(!db.needs_login());
     db.save(&server, EMAIL).unwrap();
     let mut original =
@@ -680,8 +912,8 @@ fn fixture() {
             .unwrap(),
     );
     wait_for(|| rbw::dirs::socket_file().exists());
-    if scenario != "locked-success" {
-        success(&run(&["unlock"], false));
+    if !matches!(scenario.as_str(), "locked-success" | "ssh-prompt") {
+        success(&finish(interactive(UNLOCK)));
         decrypt(&old.cipher, "fixture-11", None);
         decrypt(&old.org_cipher, "org-fixture-11", Some("fixture-org"));
     }
@@ -695,29 +927,23 @@ fn fixture() {
             std::fs::write(root.join(file), "").unwrap();
         }
     }
-    if scenario == "disconnect" {
-        use std::os::unix::ffi::OsStrExt as _;
-        let fifo = root.join("pinentry-lifetime");
-        let name =
-            std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: the NUL-terminated fixture-local path remains valid for the call.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let mut lifetime = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(fifo)
-            .unwrap();
+    if let Some(keys) = ssh_keys {
+        ssh_no_prompt(&root, &keys);
+    } else if scenario == "disconnect" {
+        #[cfg(target_os = "linux")]
+        let mut lifetime = dialog_lifetime(&root);
         std::fs::write(root.join("block"), "").unwrap();
-        let (mut first, _master) = cli(&["sync", "--reauth"], true);
+        let mut first = interactive(REAUTH);
         wait_for(|| counts(&root).0 == 1);
-        let mut marker = [0; 32];
-        assert!(lifetime.read(&mut marker).unwrap() > 0);
+        #[cfg(target_os = "linux")]
+        assert!(lifetime.read(&mut [0; 32]).unwrap() > 0);
         first.kill().unwrap();
         first.wait().unwrap();
-        wait_for(|| match lifetime.read(&mut marker) {
+        #[cfg(target_os = "linux")]
+        wait_for(|| match lifetime.read(&mut [0; 32]) {
             Ok(0) => true,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-            other => panic!("pinentry lifetime: {other:?}"),
+            other => panic!("dialog lifetime: {other:?}"),
         });
         assert_eq!(
             std::fs::read(rbw::dirs::db_file(&server, EMAIL)).unwrap(),
@@ -726,7 +952,7 @@ fn fixture() {
         assert_eq!(mock.lock().unwrap().passwords, 0);
         std::fs::remove_file(root.join("block")).unwrap();
         std::fs::write(root.join("reject"), "").unwrap();
-        let result = run(&["sync", "--reauth"], true);
+        let result = finish(interactive(REAUTH));
         assert!(!result.status.success(), "{result:?}");
         assert_eq!(counts(&root), (2, 0));
     } else if matches!(
@@ -734,7 +960,7 @@ fn fixture() {
         "locked-success" | "expired-success"
     ) {
         std::fs::write(root.join("block"), "").unwrap();
-        let (first, _master) = cli(&["sync", "--reauth"], true);
+        let first = interactive(REAUTH);
         wait_for(|| counts(&root).0 == 1);
         wait_for(|| {
             matches!(
@@ -766,10 +992,10 @@ fn fixture() {
             "Notes":old.cipher,"SecureNote":{},"Reprompt":0}],"Folders":[],"Profile":{
             "Key":old.protected,"PrivateKey":old.private,"Organizations":[{"Id":"fixture-org","Key":old.org}]}}).to_string()).unwrap();
         std::fs::write(root.join("block"), "").unwrap();
-        let (mut first, _master) = cli(&["sync", "--reauth"], true);
+        let mut first = interactive(REAUTH);
         wait_for(|| counts(&root).0 == 1);
         std::fs::write(root.join("normal-race"), "").unwrap();
-        let (normal, _normal_master) = cli(&["sync"], false);
+        let normal = cli(&["sync"]);
         wait_for(|| root.join("normal-started").exists());
         std::fs::remove_file(root.join("block")).unwrap();
         wait_for(|| root.join("candidate-ready").exists());
@@ -791,7 +1017,7 @@ fn fixture() {
             success(&finish(normal));
             std::fs::remove_file(root.join("normal-race")).unwrap();
             std::fs::write(root.join("reject"), "").unwrap();
-            let result = run(&["sync", "--reauth"], true);
+            let result = finish(interactive(REAUTH));
             assert!(!result.status.success(), "{result:?}");
             assert_eq!(counts(&root), (2, 1));
         } else {
@@ -813,8 +1039,8 @@ fn fixture() {
             assert_eq!(counts(&root), (1, 1));
         }
     } else if scenario == "background" {
-        assert!(!run(&["sync"], true).status.success());
-        assert!(!run(&["sync", "--reauth"], false).status.success());
+        assert!(!finish(terminal(&["sync"])).status.success());
+        assert!(!run(REAUTH).status.success());
         assert!(matches!(
             request(rbw::protocol::Action::Sync),
             rbw::protocol::Response::Error { .. }
@@ -824,7 +1050,7 @@ fn fixture() {
         assert_eq!(counts(&root), (0, 0));
     } else if scenario == "stale-snapshot" {
         std::fs::write(root.join("block"), "").unwrap();
-        let (first, _master) = cli(&["sync", "--reauth"], true);
+        let first = interactive(REAUTH);
         wait_for(|| counts(&root).0 == 1);
         let mut newer = Db::load(&server, EMAIL).unwrap();
         newer.refresh_token = Some("external-newer-refresh".into());
@@ -836,9 +1062,9 @@ fn fixture() {
         assert_eq!(counts(&root), (1, 1));
     } else if scenario == "concurrent" {
         std::fs::write(root.join("block"), "").unwrap();
-        let (first, _master) = cli(&["sync", "--reauth"], true);
+        let first = interactive(REAUTH);
         wait_for(|| counts(&root).0 == 1);
-        let second = run(&["sync", "--reauth"], true);
+        let second = finish(interactive(REAUTH));
         assert!(!second.status.success(), "{second:?}");
         assert!(
             String::from_utf8_lossy(&second.stderr)
@@ -855,7 +1081,7 @@ fn fixture() {
         assert!(!finish(first).status.success());
         assert_eq!(counts(&root), (1, 0));
     } else {
-        let result = run(&["sync", "--reauth"], true);
+        let result = finish(interactive(REAUTH));
         assert!(!String::from_utf8_lossy(&result.stdout).contains(SECRET));
         assert!(!String::from_utf8_lossy(&result.stderr).contains(SECRET));
         if scenario == "success" || scenario == "totp-success" {
@@ -887,7 +1113,7 @@ fn fixture() {
                 Some(new.cipher.as_str())
             );
             mock.lock().unwrap().scenario = "rotate".into();
-            success(&run(&["sync"], false));
+            success(&run(&["sync"]));
             assert_eq!(
                 mock.lock().unwrap().refreshes,
                 ["old-refresh", "candidate-refresh"]

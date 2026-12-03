@@ -1,4 +1,4 @@
-// Prevent other user processes from attaching to the rbw agent and dumping
+// Prevent other user processes from attaching to the rbw process and dumping
 // memory This is not perfect protection, but closes a door. Unfortunately,
 // prctl only works on Linux.
 #[cfg(target_os = "linux")]
@@ -13,7 +13,7 @@ pub fn disable_tracing() -> anyhow::Result<()> {
         Ok(())
     } else {
         let e = std::io::Error::last_os_error();
-        Err(anyhow::anyhow!("failed to disable PTRACE_ATTACH, agent memory may be dumpable by other processes: {e}"))
+        Err(anyhow::anyhow!("failed to disable PTRACE_ATTACH, process memory may be dumpable by other processes: {e}"))
     }
 }
 
@@ -27,7 +27,7 @@ pub fn disable_tracing() -> anyhow::Result<()> {
     if ret != 0 {
         let e = std::io::Error::last_os_error();
         return Err(anyhow::anyhow!(
-            "failed to deny debugger attach, agent memory may be readable by other processes: {}", e
+            "failed to deny debugger attach, process memory may be readable by other processes: {}", e
         ));
     }
 
@@ -42,7 +42,7 @@ pub fn disable_tracing() -> anyhow::Result<()> {
     if ret != 0 {
         let e = std::io::Error::last_os_error();
         return Err(anyhow::anyhow!(
-            "failed to disable core dumps, agent memory may be dumped to disk: {}", e
+            "failed to disable core dumps, process memory may be dumped to disk: {}", e
         ));
     }
 
@@ -51,5 +51,5 @@ pub fn disable_tracing() -> anyhow::Result<()> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn disable_tracing() -> anyhow::Result<()> {
-    Err(anyhow::anyhow!("failed to disable PTRACE_ATTACH, agent memory may be dumpable by other processes: unimplemented on this platform"))
+    Err(anyhow::anyhow!("failed to disable PTRACE_ATTACH, process memory may be dumpable by other processes: unimplemented on this platform"))
 }

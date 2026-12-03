@@ -3,7 +3,6 @@ use anyhow::Context as _;
 mod actions;
 mod agent;
 mod daemon;
-mod debugger;
 mod notifications;
 mod sock;
 mod ssh_agent;
@@ -45,7 +44,7 @@ async fn tokio_main(
             notifications_handler,
             master_password_reprompt: std::collections::HashSet::new(),
             master_password_reprompt_initialized: false,
-            last_environment: rbw::protocol::Environment::default(),
+            lock_generation: 0,
             #[cfg(feature = "clipboard")]
             clipboard: arboard::Clipboard::new()
                 .inspect_err(|e| {
@@ -79,7 +78,7 @@ fn real_main() -> anyhow::Result<()> {
     let startup_ack =
         daemon::daemonize(no_daemonize).context("failed to daemonize")?;
 
-    if let Err(e) = debugger::disable_tracing() {
+    if let Err(e) = rbw::debugger::disable_tracing() {
         log::warn!("{e}");
     }
 

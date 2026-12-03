@@ -1268,7 +1268,6 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
                 .context("failed to parse value for sync_interval")?;
             config.sync_interval = interval;
         }
-        "pinentry" => config.pinentry = value.to_string(),
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1297,7 +1296,6 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         "lock_timeout" => {
             config.lock_timeout = rbw::config::default_lock_timeout();
         }
-        "pinentry" => config.pinentry = rbw::config::default_pinentry(),
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1319,24 +1317,24 @@ fn clipboard_store(val: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn register() -> anyhow::Result<()> {
+pub fn register(mode: crate::prompt::Mode) -> anyhow::Result<()> {
     ensure_agent()?;
-    crate::actions::register()?;
+    crate::actions::register(mode)?;
 
     Ok(())
 }
 
-pub fn login() -> anyhow::Result<()> {
+pub fn login(mode: crate::prompt::Mode) -> anyhow::Result<()> {
     ensure_agent()?;
-    crate::actions::login()?;
+    crate::actions::login(mode)?;
 
     Ok(())
 }
 
-pub fn unlock() -> anyhow::Result<()> {
+pub fn unlock(mode: crate::prompt::Mode) -> anyhow::Result<()> {
     ensure_agent()?;
-    crate::actions::login()?;
-    crate::actions::unlock()?;
+    crate::actions::login(mode)?;
+    crate::actions::unlock(mode)?;
 
     Ok(())
 }
@@ -1350,17 +1348,14 @@ pub fn unlocked() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn sync(reauth: bool) -> anyhow::Result<()> {
+pub fn sync(reauth: bool, mode: crate::prompt::Mode) -> anyhow::Result<()> {
     if reauth {
-        use std::io::IsTerminal as _;
-        if !std::io::stdin().is_terminal() {
-            anyhow::bail!("sync --reauth requires an interactive terminal");
-        }
+        anyhow::ensure!(crate::prompt::available(mode), "sync --reauth requires a foreground terminal or a desktop session with --gui");
         ensure_agent()?;
-        return crate::actions::sync_interactive();
+        return crate::actions::sync_interactive(mode);
     }
     ensure_agent()?;
-    crate::actions::login()?;
+    crate::actions::login(mode)?;
     crate::actions::sync()?;
 
     Ok(())
@@ -1376,7 +1371,7 @@ pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
             .collect::<anyhow::Result<_>>()?
     };
 
-    unlock()?;
+    unlock(crate::prompt::Mode::Tty)?;
 
     let db = load_db()?;
     let mut entries: Vec<DecryptedListCipher> = db
@@ -1403,7 +1398,7 @@ pub fn get(
     ignore_case: bool,
     list_fields: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
+    unlock(crate::prompt::Mode::Tty)?;
 
     let db = load_db()?;
 
@@ -1504,7 +1499,7 @@ pub fn search(
             .collect::<anyhow::Result<_>>()?
     };
 
-    unlock()?;
+    unlock(crate::prompt::Mode::Tty)?;
 
     let db = load_db()?;
 
@@ -1534,7 +1529,7 @@ pub fn code(
     clipboard: bool,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
+    unlock(crate::prompt::Mode::Tty)?;
 
     let db = load_db()?;
 
@@ -1569,7 +1564,7 @@ pub fn add(
     uris: &[(String, Option<rbw::api::UriMatchType>)],
     folder: Option<&str>,
 ) -> anyhow::Result<()> {
-    unlock()?;
+    unlock(crate::prompt::Mode::Tty)?;
 
     let name = crate::actions::encrypt(name, None)?;
 
@@ -1651,7 +1646,7 @@ pub fn generate(
     println!("{password}");
 
     if let Some(name) = name {
-        unlock()?;
+        unlock(crate::prompt::Mode::Tty)?;
 
         let name = crate::actions::encrypt(name, None)?;
         let username = username
@@ -1717,7 +1712,7 @@ pub fn edit(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
+    unlock(crate::prompt::Mode::Tty)?;
 
     let db = load_db()?;
 
@@ -1835,7 +1830,7 @@ pub fn remove(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
+    unlock(crate::prompt::Mode::Tty)?;
 
     let db = load_db()?;
 
@@ -1861,7 +1856,7 @@ pub fn history(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
+    unlock(crate::prompt::Mode::Tty)?;
 
     let db = load_db()?;
 

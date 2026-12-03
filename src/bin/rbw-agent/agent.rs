@@ -27,6 +27,7 @@ impl Agent {
         pub enum Event {
             Request(std::io::Result<tokio::net::UnixStream>),
             Timeout(()),
+            Logout,
             Sync(()),
         }
 
@@ -42,7 +43,7 @@ impl Agent {
                 notifications,
             )
             .map(|message| match message {
-                crate::notifications::Message::Logout => Event::Timeout(()),
+                crate::notifications::Message::Logout => Event::Logout,
                 crate::notifications::Message::Sync => Event::Sync(()),
             })
             .boxed();
@@ -63,11 +64,13 @@ impl Agent {
             .boxed(),
             notifications,
         ]);
+        let prompts = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         while let Some(event) = stream.next().await {
             match event {
                 Event::Request(res) => {
                     let mut sock = crate::sock::Sock::new(
                         res.context("failed to accept incoming connection")?,
+                        prompts.clone(),
                     );
                     let state = self.state.clone();
                     tokio::spawn(async move {
@@ -84,6 +87,9 @@ impl Agent {
                 }
                 Event::Timeout(()) => {
                     self.state.lock().await.clear();
+                }
+                Event::Logout => {
+                    self.state.lock().await.invalidate_unlock();
                 }
                 Event::Sync(()) => {
                     let state = self.state.clone();
@@ -116,18 +122,19 @@ async fn handle_request(
             return Ok(());
         }
     };
-    let (action, environment) = req.into_parts();
+    let (action, interactive) = req.into_parts();
+    sock.set_interactive(interactive);
     let set_timeout = match &action {
         rbw::protocol::Action::Register => {
-            crate::actions::register(sock, &environment).await?;
+            crate::actions::register(sock).await?;
             true
         }
         rbw::protocol::Action::Login => {
-            crate::actions::login(sock, state.clone(), &environment).await?;
+            crate::actions::login(sock, state.clone()).await?;
             true
         }
         rbw::protocol::Action::Unlock => {
-            crate::actions::unlock(sock, state.clone(), &environment).await?;
+            crate::actions::unlock(sock, state.clone()).await?;
             true
         }
         rbw::protocol::Action::CheckLock => {
@@ -143,12 +150,7 @@ async fn handle_request(
             false
         }
         rbw::protocol::Action::SyncInteractive => {
-            crate::actions::sync_interactive(
-                sock,
-                state.clone(),
-                &environment,
-            )
-            .await?;
+            crate::actions::sync_interactive(sock, state.clone()).await?;
             false
         }
         rbw::protocol::Action::Decrypt {
@@ -162,7 +164,6 @@ async fn handle_request(
             crate::actions::decrypt(
                 sock,
                 state.clone(),
-                &environment,
                 &cipherstring,
                 entry_key.as_deref(),
                 org_id.as_deref(),
@@ -192,10 +193,8 @@ async fn handle_request(
         }
     };
 
-    let mut state = state.lock().await;
-    state.set_last_environment(environment);
     if set_timeout {
-        state.set_timeout();
+        state.lock().await.set_timeout();
     }
 
     Ok(())

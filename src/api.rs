@@ -75,10 +75,6 @@ impl TwoFactorProviderType {
             _ => "Two Factor Authentication",
         }
     }
-
-    pub fn grab(&self) -> bool {
-        !matches!(self, Self::Email)
-    }
 }
 
 impl<'de> serde::Deserialize<'de> for TwoFactorProviderType {

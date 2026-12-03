@@ -169,18 +169,6 @@ pub enum Error {
     #[error("failed to run argon2")]
     Argon2,
 
-    #[error("pinentry cancelled")]
-    PinentryCancelled,
-
-    #[error("pinentry error: {error}")]
-    PinentryErrorMessage { error: String },
-
-    #[error("error reading pinentry output")]
-    PinentryReadOutput { source: tokio::io::Error },
-
-    #[error("error waiting for pinentry to exit")]
-    PinentryWait { source: tokio::io::Error },
-
     #[error("This device has not yet been registered with the Bitwarden server. Run `rbw register` first, and then try again.")]
     RegistrationRequired,
 
@@ -241,9 +229,6 @@ pub enum Error {
         file: std::path::PathBuf,
     },
 
-    #[error("error spawning pinentry")]
-    Spawn { source: tokio::io::Error },
-
     #[error("cipherstring type {ty} too old\n\nPlease rotate your account encryption key (https://bitwarden.com/help/article/account-encryption-key/) and try again.")]
     TooOldCipherStringType { ty: String },
 
@@ -255,9 +240,6 @@ pub enum Error {
 
     #[error("unimplemented cipherstring type: {ty}")]
     UnimplementedCipherStringType { ty: String },
-
-    #[error("error writing to pinentry stdin")]
-    WriteStdin { source: tokio::io::Error },
 
     #[error("invalid kdf type: {ty}")]
     InvalidKdfType { ty: String },

@@ -1,24 +1,25 @@
-use std::{io::Read as _, os::unix::ffi::OsStringExt as _};
+use std::io::Read as _;
 
 use anyhow::Context as _;
 
-pub fn register() -> anyhow::Result<()> {
-    simple_action(rbw::protocol::Action::Register)
+use crate::prompt::Mode;
+
+pub fn register(mode: Mode) -> anyhow::Result<()> {
+    prompt_action(rbw::protocol::Action::Register, mode)
 }
 
-pub fn login() -> anyhow::Result<()> {
-    simple_action(rbw::protocol::Action::Login)
+pub fn login(mode: Mode) -> anyhow::Result<()> {
+    prompt_action(rbw::protocol::Action::Login, mode)
 }
 
-pub fn unlock() -> anyhow::Result<()> {
-    simple_action(rbw::protocol::Action::Unlock)
+pub fn unlock(mode: Mode) -> anyhow::Result<()> {
+    prompt_action(rbw::protocol::Action::Unlock, mode)
 }
 
 pub fn unlocked() -> anyhow::Result<()> {
     match crate::sock::Sock::connect() {
         Ok(mut sock) => {
             sock.send(&rbw::protocol::Request::new(
-                get_environment(),
                 rbw::protocol::Action::CheckLock,
             ))?;
 
@@ -48,8 +49,8 @@ pub fn sync() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Sync)
 }
 
-pub fn sync_interactive() -> anyhow::Result<()> {
-    simple_action(rbw::protocol::Action::SyncInteractive)
+pub fn sync_interactive(mode: Mode) -> anyhow::Result<()> {
+    prompt_action(rbw::protocol::Action::SyncInteractive, mode)
 }
 
 pub fn lock() -> anyhow::Result<()> {
@@ -68,7 +69,6 @@ pub fn quit() -> anyhow::Result<()> {
                 anyhow::bail!("failed to read pid from pidfile");
             };
             sock.send(&rbw::protocol::Request::new(
-                get_environment(),
                 rbw::protocol::Action::Quit,
             ))?;
             wait_for_exit(pid);
@@ -89,17 +89,14 @@ pub fn decrypt(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<String> {
-    let mut sock = connect()?;
-    sock.send(&rbw::protocol::Request::new(
-        get_environment(),
+    let res = prompt_request(
         rbw::protocol::Action::Decrypt {
             cipherstring: cipherstring.to_string(),
             entry_key: entry_key.map(std::string::ToString::to_string),
             org_id: org_id.map(std::string::ToString::to_string),
         },
-    ))?;
-
-    let res = sock.recv()?;
+        Mode::Tty,
+    )?;
     match res {
         rbw::protocol::Response::Decrypt { plaintext } => Ok(plaintext),
         rbw::protocol::Response::Error { error } => {
@@ -115,7 +112,6 @@ pub fn encrypt(
 ) -> anyhow::Result<String> {
     let mut sock = connect()?;
     sock.send(&rbw::protocol::Request::new(
-        get_environment(),
         rbw::protocol::Action::Encrypt {
             plaintext: plaintext.to_string(),
             org_id: org_id.map(std::string::ToString::to_string),
@@ -140,10 +136,7 @@ pub fn clipboard_store(text: &str) -> anyhow::Result<()> {
 
 pub fn version() -> anyhow::Result<u32> {
     let mut sock = connect()?;
-    sock.send(&rbw::protocol::Request::new(
-        get_environment(),
-        rbw::protocol::Action::Version,
-    ))?;
+    sock.send(&rbw::protocol::Request::new(rbw::protocol::Action::Version))?;
 
     let res = sock.recv()?;
     match res {
@@ -157,10 +150,33 @@ pub fn version() -> anyhow::Result<u32> {
 
 fn simple_action(action: rbw::protocol::Action) -> anyhow::Result<()> {
     let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(action))?;
+    expect_ack(sock.recv()?)
+}
 
-    sock.send(&rbw::protocol::Request::new(get_environment(), action))?;
+fn prompt_action(
+    action: rbw::protocol::Action,
+    mode: Mode,
+) -> anyhow::Result<()> {
+    expect_ack(prompt_request(action, mode)?)
+}
 
-    let res = sock.recv()?;
+fn prompt_request(
+    action: rbw::protocol::Action,
+    mode: Mode,
+) -> anyhow::Result<rbw::protocol::Response> {
+    let mut sock = connect()?;
+    let request = rbw::protocol::Request::new(action);
+    if matches!(mode, Mode::Gui) || crate::prompt::available(mode) {
+        sock.send(&request.with_interaction())?;
+        sock.recv_with_prompts(mode)
+    } else {
+        sock.send(&request)?;
+        sock.recv()
+    }
+}
+
+fn expect_ack(res: rbw::protocol::Response) -> anyhow::Result<()> {
     match res {
         rbw::protocol::Response::Ack => Ok(()),
         rbw::protocol::Response::Error { error } => {
@@ -189,19 +205,4 @@ fn wait_for_exit(pid: rustix::process::Pid) {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-}
-
-fn get_environment() -> rbw::protocol::Environment {
-    let tty = std::env::var_os("RBW_TTY").or_else(|| {
-        rustix::termios::ttyname(std::io::stdin(), vec![])
-            .ok()
-            .map(|p| std::ffi::OsString::from_vec(p.as_bytes().to_vec()))
-    });
-
-    let env_vars = std::env::vars_os()
-        .filter(|(var_name, _)| {
-            (*rbw::protocol::ENVIRONMENT_VARIABLES_OS).contains(var_name)
-        })
-        .collect();
-    rbw::protocol::Environment::new(tty, env_vars)
 }

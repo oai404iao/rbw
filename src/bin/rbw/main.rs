@@ -5,6 +5,7 @@ use clap::{CommandFactory as _, Parser as _};
 
 mod actions;
 mod commands;
+mod prompt;
 mod sock;
 
 #[derive(Debug, clap::Args)]
@@ -17,6 +18,22 @@ struct FindArgs {
     folder: Option<String>,
     #[arg(short, long, help = "Ignore case")]
     ignorecase: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct PromptArgs {
+    #[arg(long, help = "Use a graphical prompt")]
+    gui: bool,
+}
+
+impl PromptArgs {
+    fn mode(&self) -> prompt::Mode {
+        if self.gui {
+            prompt::Mode::Gui
+        } else {
+            prompt::Mode::Tty
+        }
+    }
 }
 
 #[derive(Debug, clap::Parser)]
@@ -37,13 +54,13 @@ enum Opt {
             personal API key (instead of your password) first before regular \
             logins will work."
     )]
-    Register,
+    Register(PromptArgs),
 
     #[command(about = "Log in to the Bitwarden server")]
-    Login,
+    Login(PromptArgs),
 
     #[command(about = "Unlock the local Bitwarden database")]
-    Unlock,
+    Unlock(PromptArgs),
 
     #[command(about = "Check if the local Bitwarden database is unlocked")]
     Unlocked,
@@ -52,9 +69,11 @@ enum Opt {
     Sync {
         #[arg(
             long,
-            help = "Allow confirmed re-authentication after a rejected refresh token (terminal required)"
+            help = "Allow confirmed re-authentication after a rejected refresh token"
         )]
         reauth: bool,
+        #[arg(long, requires = "reauth", help = "Use a graphical prompt")]
+        gui: bool,
     },
 
     #[command(
@@ -251,9 +270,9 @@ impl Opt {
             Self::Config { config } => {
                 format!("config {}", config.subcommand_name())
             }
-            Self::Register => "register".to_string(),
-            Self::Login => "login".to_string(),
-            Self::Unlock => "unlock".to_string(),
+            Self::Register(_) => "register".to_string(),
+            Self::Login(_) => "login".to_string(),
+            Self::Unlock(_) => "unlock".to_string(),
             Self::Unlocked => "unlocked".to_string(),
             Self::Sync { .. } => "sync".to_string(),
             Self::List { .. } => "list".to_string(),
@@ -338,11 +357,13 @@ fn main() {
             Config::Set { key, value } => commands::config_set(&key, &value),
             Config::Unset { key } => commands::config_unset(&key),
         },
-        Opt::Register => commands::register(),
-        Opt::Login => commands::login(),
-        Opt::Unlock => commands::unlock(),
+        Opt::Register(prompt) => commands::register(prompt.mode()),
+        Opt::Login(prompt) => commands::login(prompt.mode()),
+        Opt::Unlock(prompt) => commands::unlock(prompt.mode()),
         Opt::Unlocked => commands::unlocked(),
-        Opt::Sync { reauth } => commands::sync(reauth),
+        Opt::Sync { reauth, gui } => {
+            commands::sync(reauth, PromptArgs { gui }.mode())
+        }
         Opt::List { fields, raw } => commands::list(&fields, raw),
         Opt::Get {
             find_args,

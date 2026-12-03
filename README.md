@@ -47,13 +47,11 @@ invalid candidate data leave the previous cache and keys in place. Normal
 autolock deadlines and remote logout notifications still apply.
 
 Ordinary `sync`, internal sync after mutations, timers, notifications and
-automatic key lookups do not initiate this recovery. A terminal alone is not
-consent: the flag and confirmation are both required. Non-terminal
-`sync --reauth` is rejected. Existing initial-login/unlock behavior is not
-changed. Concurrent recovery requests fail as busy instead of queuing more
+automatic key lookups do not initiate this recovery. Recovery requires the flag and a confirmation. Run it in a foreground
+terminal or pass `--gui` from a Linux desktop session. Concurrent recovery requests fail as busy instead of queuing more
 dialogs; a changed cache aborts the candidate commit rather than overwriting
 another writer. Closing the requesting CLI cancels recovery before commit
-and terminates its pending pinentry. Once atomic commit begins, disk and
+and closes its foreground prompt. Once atomic commit begins, disk and
 memory updates finish together even if the caller disconnects.
 
 Plan package installation and a manual agent switch in a maintenance window.
@@ -133,9 +131,14 @@ it out via `nix-shell -p rbw`.
 ### Other
 
 With a working Rust installation, `rbw` can be installed via `cargo install
---locked rbw`. This requires that the
-[`pinentry`](https://www.gnupg.org/related_software/pinentry/index.en.html)
-program is installed (to display password prompts).
+--locked rbw`.
+
+## Unlocking
+
+Run `rbw unlock` from a foreground terminal, including an SSH session with a
+PTY. On a Linux desktop, `rbw unlock --gui` uses the optional `zenity` program.
+`register`, `login` and `sync --reauth` also accept `--gui`. The old `pinentry`
+configuration setting is ignored.
 
 ## Configuration
 
@@ -161,9 +164,6 @@ configuration options:
 * `sync_interval`: `rbw` will automatically sync the database from the server
   at an interval of this many seconds, while the agent is running. Setting
   this value to `0` disables this behavior. Defaults to `3600` (one hour).
-* `pinentry`: The
-  [pinentry](https://www.gnupg.org/related_software/pinentry/index.html)
-  executable to use. Defaults to `pinentry`.
 
 ### Profiles
 
@@ -220,6 +220,11 @@ export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/rbw/ssh-agent-socket"
 
 If you're using a profile, the socket will be located at
 `"XDG_RUNTIME_DIR/rbw-<profile>/ssh-agent-socket"`.
+
+While the vault is locked, the SSH agent returns an empty identity list
+and declines signing requests. It also omits keys that require a master
+password reprompt. Unlock explicitly before an SSH command that uses an
+ordinary key in the vault.
 
 ### 2FA support
 
