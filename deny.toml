@@ -35,8 +35,8 @@ skip = [
     { name = "thiserror-impl", version = "2.0.17" },
     # until the rand 0.8 -> 0.9 transition finished making its way through
     # the crate ecosystem
-    { name = "rand", version = "0.8.5" },
-    { name = "rand", version = "0.9.2" },
+    { name = "rand", version = "0.8.6" },
+    { name = "rand", version = "0.9.3" },
     { name = "rand_core", version = "0.6.4" },
     { name = "rand_core", version = "0.9.3" },
     { name = "rand_chacha", version = "0.3.1" },
